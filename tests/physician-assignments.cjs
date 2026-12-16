@@ -110,6 +110,8 @@ const path = require('node:path');
                   SCH_EVENT_ID: a.id, PERSON_ID: a.id, ENCNTR_ID: a.id, NURSE_NOTE: a.note
                 })) });
               case 'mrd_onc_nurse_notes_pending':
+                if (m.pendingError) return finish({ SUCCESS: 0, PENDING: m.pending });
+                if (m.failPending) return finish({}, 503);
                 if (m.holdPending) {
                   m.finishPending = () => finish({ PENDING: m.pending });
                   return;
@@ -166,7 +168,7 @@ const path = require('node:path');
     assert.equal(await at('#nurseCommentsReportButton, #nurseCommentsReportDialog').count(), 0);
     const printArea = at('#printArea');
     await at('#printOptionsButton').click();
-    assert.equal(await at('input[name="printLayout"]').count(), 5);
+    assert.equal(await at('input[name="printLayout"]').count(), 6);
     assert.equal(await at('input[name="printLayout"]').first().getAttribute('value'), 'comments');
     assert(await at('input[value="comments"]').isChecked());
     assert.equal(await at('#printAttending').inputValue(), 'current');
@@ -508,6 +510,9 @@ const path = require('node:path');
       await wait('#chargeNurseAccessStatus', label);
       await wait('#appointmentCount', count);
       assert(await at('#selectAllPhysicians').isDisabled());
+      await at("#printOptionsButton").click();
+      assert.equal(await at("#pendingLayout").isEnabled(), role === "view-only");
+      await at("#cancelPrint").click();
       assert.equal(await at('[data-admin-release]').count(), 0);
       await page.evaluate(() => {
         const button = document.createElement('button');
@@ -527,6 +532,108 @@ const path = require('node:path');
       }
       assert.equal(await at('[data-pending-clear]').count(), 0);
     }
+    await page.goto('http://localhost:8765/index.html');
+    await wait('#pendingCount', '1');
+    assert.equal(await at('#runOriginalReport').count(), 0);
+    await at('#searchBox').fill('no match');
+    await page.evaluate(() => {
+      Object.assign(mock.pending[0], { ATTENDING: 'Zulu', APPT_TIME: '08:45', MRN: '00123',
+        HIGHLIGHT: 'yellow', SCH_STATE: 'Booked' });
+      Object.assign(mock.pending[1], { ATTENDING: 'Alpha', APPT_DATE: '2026-11-19 11:30' });
+      Object.assign(mock.pending[2], { ATTENDING: 'Alpha', APPT_DATE: '2026-OCT-05 14:30' });
+      mock.pending.push({ ...mock.pending[0], NURSE_NOTE: 'Inactive', ACTIVE_IND: 0 },
+        { ...mock.pending[0], PATIENT_NAME: 'Blank', NURSE_NOTE: '  ' });
+    });
+    await at('#printOptionsButton').click();
+    await at('#printNotes').uncheck();
+    await at('#printOnlyWithComments').uncheck();
+    await at('#pendingLayout').check();
+    for (const id of ['printNotes', 'printOnlyWithComments']) {
+      assert(await at('#' + id).isDisabled());
+      assert(await at('#' + id).isChecked());
+    }
+    await at('[value="worksheet"]').check();
+    for (const id of ['printNotes', 'printOnlyWithComments']) {
+      assert(await at('#' + id).isEnabled());
+      assert(!(await at('#' + id).isChecked()));
+    }
+    await at('#pendingLayout').check();
+    await at('#previewPrint').click();
+    await wait('#printArea', 'Assigned Pending');
+    assert.deepEqual(await printArea.locator('thead th').allTextContents(),
+      ['Appointment date and time', 'Patient', 'MRN', 'Nurse comments']);
+    assert.deepEqual(await printArea.locator('td').allTextContents(),
+      ['2026-11-19 08:45', 'Assigned Pending', '00123', 'Pending note']);
+    assert.equal(await printArea.locator('.highlight-yellow').count(), 0);
+    await page.evaluate(() => {
+      mock.assignments[1].NURSE_PRSNL_ID = 6227469;
+      mock.pending[1].NURSE_NOTE = 'Fresh note';
+    });
+    await at('#printFromPreview').click();
+    await page.waitForFunction(() => mock.printCount === 1);
+    assert.deepEqual(await printArea.locator('.print-attending-heading').allTextContents(), ['Alpha', 'Zulu']);
+    assert.match(await printArea.textContent(), /Historical Pending.*Other Pending.*Fresh note.*Assigned Pending.*confidential/s);
+    await page.evaluate(() => { mock.assignments[0].NURSE_PRSNL_ID = 2; });
+    await at('#printFromPreview').click();
+    await page.waitForFunction(() => mock.printCount === 2);
+    assert.doesNotMatch(await printArea.textContent(), /Assigned Pending/);
+    await page.evaluate(() => { mock.failPending = true; });
+    await at('#printFromPreview').click();
+    await wait('#printArea .print-assignment-status', '503');
+    assert.equal(await printArea.locator('.print-sheet').count(), 0);
+    await at('#closePrintPreview').click();
+    await page.evaluate(() => { mock.failPending = false; mock.failGet = true; });
+    await at('#printOptionsButton').click();
+    await at('#doPrint').click();
+    await wait('#printAssignmentStatus', '503');
+    assert.equal(await printCount(), 2);
+    await at('#printAttending').selectOption('564826');
+    await at('#printHighlights').check();
+    await at('#printStatuses').check();
+    await at('#doPrint').click();
+    await page.waitForFunction(() => mock.printCount === 3);
+    assert.match(await printArea.textContent(), /Assigned Pending.*Booked.*Pending note/);
+    assert.doesNotMatch(await printArea.textContent(), /Other Pending|Inactive|Blank/);
+    assert.equal(await printArea.locator('.highlight-yellow').count(), 1);
+    await at('#printOptionsButton').click();
+    await at('#printAttending').selectOption('all');
+    await at('#doPrint').click();
+    await page.waitForFunction(() => mock.printCount === 4);
+    assert.match(await printArea.textContent(), /Historical Pending.*Other Pending.*Assigned Pending/s);
+    assert.equal(await at('#pendingCount').textContent(), '0');
+    await at('#printOptionsButton').click();
+    await page.evaluate(() => { mock.pendingError = true; });
+    await at('#doPrint').click();
+    await wait('#printAssignmentStatus', 'Invalid pending');
+    assert.equal(await printCount(), 4);
+    await page.evaluate(() => { mock.pendingError = false; mock.pending = []; });
+    await at('#doPrint').click();
+    await wait('#printAssignmentStatus', 'No matching');
+    await page.evaluate(() => { mock.pending = {}; });
+    await at('#doPrint').click();
+    await wait('#printAssignmentStatus', 'Invalid pending');
+    await page.evaluate(() => { mock.holdPending = true; });
+    const pendingGets = () => page.evaluate(() => mock.calls.filter(([n]) => n.endsWith('_pending')).length);
+    const before = await pendingGets();
+    await at('#doPrint').click();
+    assert(await at('#previewPrint').isDisabled());
+    await at('#previewPrint').dispatchEvent('click');
+    assert.equal(await pendingGets(), before + 1);
+    await page.clock.fastForward(30001);
+    await wait('#printAssignmentStatus', 'timed out');
+    await page.evaluate(() => mock.finishPending());
+    assert.equal(await printCount(), 4);
+    assert.equal(await printArea.locator('.print-sheet').count(), 0);
+
+    await page.goto('http://localhost:8765/index.html?role=admin');
+    await wait('#pendingCount', '5');
+    await at('#printOptionsButton').click();
+    await at('#pendingLayout').check();
+    await at('#doPrint').click();
+    await page.waitForFunction(() => mock.printCount === 1);
+    assert.match(await printArea.textContent(), /Unassigned Physician Pending/);
+    assert.match(await printArea.textContent(), /Unlinked Pending/);
+    assert.equal(await printArea.locator('.print-attending-heading').count(), 4);
     assert.deepEqual(errors, []);
     console.log('Mocked Chromium workflow passed');
   } finally {

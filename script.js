@@ -1105,10 +1105,16 @@
       const key = String(a.attendingPersonId || a.attending);
       if (!map.has(key)) map.set(key, a.attending);
     });
+    if ($('pendingLayout').checked && canPrintPending()) {
+      // A physician may have pending comments but no visits on the dashboard date.
+      activePhysicians().forEach(({ id, name }) => {
+        if (!map.has(String(id))) map.set(String(id), name);
+      });
+    }
     return [...map].sort((a, b) => a[1].localeCompare(b[1]));
   }
 
-  function setOptions() {
+  function setPrintAttendings() {
     // Keep the existing print dialog's individual-physician options.
     const options = allAttendingOptions();
     const previous = $('printAttending').value;
@@ -1121,6 +1127,10 @@
     $('printAttending').value =
       previous === 'current' || previous === 'all' || options.some(([k]) => k === previous)
         ? previous : 'current';
+  }
+
+  function setOptions() {
+    setPrintAttendings();
     renderPhysicianSelector();
   }
 
@@ -1535,6 +1545,50 @@
       notice('Chart launch failed: ' + e.message, true);
     }
   }
+  function canPrintPending() {
+    return state.accessChecked && personnelKey(state.userId) &&
+      (state.accessLevel === 'EDITOR' || canViewAll());
+  }
+
+  // Keep report data local. Never populate the popup or badge from unrestricted results.
+  function pendingPrintRows(root, scope) {
+    const rows = root.PENDING ?? root.pending;
+    const count = root.QUAL ?? root.qual;
+    const invalid = new Error('Invalid pending comments response. Please try again.');
+    const status = root.STATUS_DATA?.STATUS ?? root.status_data?.status ?? root.STATUS ?? root.status;
+    if (Number(root.SUCCESS ?? root.success ?? 1) !== 1 ||
+        (status != null && !['S', 'SUCCESS', '1', 'OK'].includes(String(status).trim().toUpperCase())) ||
+        !Array.isArray(rows) || (count != null && Number(count) !== rows.length)) throw invalid;
+    const result = [];
+    for (const row of rows) {
+      if (!row || typeof row !== 'object') throw invalid;
+      const field = key => row[key] ?? row[key.toLowerCase()];
+      const note = field('NURSE_NOTE');
+      if (typeof note !== 'string') throw invalid;
+      const active = field('ACTIVE_IND') ?? field('ACTIVE') ?? 1;
+      if (!note.trim() || ![1, '1', true].includes(active)) continue;
+      const attendingPersonId = pendingAttendingId(field('ATTENDING_PERSON_ID'));
+      // Only View All includes records without a linked physician, as in the popup.
+      if (!attendingPersonId && !canViewAll()) continue;
+      if (scope !== 'all' && scope !== 'current' && scope !== attendingPersonId) continue;
+      if (!['SCH_EVENT_ID', 'PERSON_ID', 'ENCNTR_ID'].every(key => Number(field(key)) > 0) ||
+          typeof field('PATIENT_NAME') !== 'string' || !field('PATIENT_NAME').trim()) throw invalid;
+      const date = String(field('APPT_DTTM') || field('APPT_DATE') || '').trim();
+      const dateTime = field('APPT_TIME') && !date.includes(':')
+        ? date + ' ' + field('APPT_TIME') : date;
+      const timestamp = Date.parse(dateTime.replace(/^(\d{4}-\d\d-\d\d)$/, '$1T00:00'));
+      if (!Number.isFinite(timestamp)) throw invalid;
+      const highlight = String(field('HIGHLIGHT') || '').toLowerCase();
+      result.push({
+        attendingPersonId, attending: String(field('ATTENDING') || 'Unassigned attending'),
+        ptName: field('PATIENT_NAME'), mrn: field('MRN') ?? '', note,
+        dateTime, timestamp, apptStatus: field('SCH_STATE') || '',
+        highlight: ['yellow', 'pink', 'green'].includes(highlight) ? highlight : ''
+      });
+    }
+    return result;
+  }
+
   function selectedPrintList() {
     const value = $('printAttending').value;
     const q = state.search.toLowerCase();
@@ -1559,10 +1613,12 @@
       statuses: $('printStatuses').checked
     };
   }
-  function buildPrint() {
+  function buildPrint(pendingRows) {
     const opts = printOptions();
-    const list = selectedPrintList();
-    const commentsReport = opts.layout === 'comments';
+    const pending = opts.layout === 'pending';
+    const list = pending ? pendingRows : selectedPrintList();
+    if (pending) opts.notes = true;
+    const commentsReport = pending || opts.layout === 'comments';
     const worksheet = opts.layout === 'worksheet';
     const printAttending = $('printAttending').value;
     const physicianLabel =
@@ -1571,7 +1627,7 @@
         : printAttending === 'current'
           ? physicianSelectionLabel()
           : $('printAttending').selectedOptions[0]?.textContent;
-    const columns = [
+    const columns = pending ? ['Appointment date and time', 'Patient', 'MRN'] : [
       'Time', 'Patient', 'MRN', 'Regimen / Plan',
       commentsReport ? 'Resource' : 'DoT'
     ];
@@ -1583,7 +1639,7 @@
     }
     if (opts.notes) columns.push('Nurse comments');
     if (worksheet) columns.push('Handwritten notes');
-    const widths = commentsReport ? [8, 19, 10, 25, 12] :
+    const widths = pending ? [18, 22, 11] : commentsReport ? [8, 19, 10, 25, 12] :
       opts.layout === 'detailed' ? [7, 15, 10, 26, 7, 17, 10, 8] :
       [10, 21, 13, 42, 14];
     if (opts.statuses && opts.layout !== 'detailed') widths.push(14);
@@ -1600,8 +1656,8 @@
       columns.map(c => '<th>' + esc(c) + '</th>').join('') +
       '</tr></thead>' + body + '</table>';
     const row = a => {
-      const e = commentsReport ? savedFor(a) : editsFor(a);
-      const cells = [
+      const e = pending ? a : commentsReport ? savedFor(a) : editsFor(a);
+      const cells = pending ? [a.dateTime, a.ptName, a.mrn] : [
         timeOf(a),
         a.ptName,
         a.mrn,
@@ -1630,14 +1686,14 @@
     if (commentsReport) {
       const attendings = new Map();
       list.forEach(a => {
-        const key = a.attendingPersonId || a.attending;
+        const key = pending ? a.attendingPersonId : a.attendingPersonId || a.attending;
         if (!attendings.has(key)) attendings.set(key, { name: a.attending, items: [] });
         attendings.get(key).items.push(a);
       });
       body = table([...attendings.values()]
         .sort((a, b) => a.name.localeCompare(b.name))
         .map(({ name, items }) => {
-          items.sort((a, b) => a.apptDttm.localeCompare(b.apptDttm));
+          items.sort((a, b) => pending ? a.timestamp - b.timestamp : a.apptDttm.localeCompare(b.apptDttm));
           return '<tbody class="print-attending-start">' +
             '<tr class="print-attending-heading"><th colspan="' + columns.length + '">' +
             esc(name) + '</th></tr>' + row(items[0]) + '</tbody>' +
@@ -1659,6 +1715,7 @@
       '<div class="print-sheet' + (commentsReport ? ' print-comments-sheet' : '') + '">' +
       '<h1>Oncology Clinic — ' +
       esc(({
+        pending: 'Pending Comments Report',
         comments: 'Nurse Comments Report',
         simple: 'Simple Daily Appointment List',
         detailed: 'Detailed Appointment List',
@@ -1667,8 +1724,8 @@
       })[opts.layout]) +
       '</h1>' +
       '<div class="print-meta">' +
-      '<span>' + esc(displayDate(state.date)) +
-      ' · ' + esc(physicianLabel || 'All Attendings') +
+      '<span>' + (pending ? '' : esc(displayDate(state.date)) + ' · ') +
+      esc(physicianLabel || 'All Attendings') +
       '</span>' +
       '<span>' + list.length +
       ' appointments' + (commentsReport ? '' :
@@ -1901,8 +1958,66 @@
     let printSession = 0;
     let printRefreshPending = false;
 
+    const commentOptions = [$('printOnlyWithComments'), $('printNotes')];
+    let previousChecks;
+    $('printForm').addEventListener('change', event => {
+      if (event.target.name !== 'printLayout') return;
+      printStatus.textContent = '';
+      const pending = $('pendingLayout').checked;
+      if (pending) previousChecks = commentOptions.map(input => input.checked);
+      if (previousChecks) {
+        commentOptions.forEach((input, i) => {
+          input.disabled = pending;
+          input.checked = pending || previousChecks[i];
+        });
+        if (!pending) previousChecks = null;
+        setPrintAttendings();
+      }
+    });
+
+    async function requestPendingPrint(action, status, stillActive, previewButton) {
+      const scope = $('printAttending').value;
+      const controls = [...printActions, $('printAttending'),
+        ...document.querySelectorAll('input[name="printLayout"]')];
+      if (previewButton) controls.push(previewButton);
+      printRefreshPending = true;
+      controls.forEach(control => { control.disabled = true; });
+      $('printArea').querySelector('.print-sheet')?.remove();
+      status.textContent = 'Loading pending comments…';
+      try {
+        if (!canPrintPending()) throw new Error('Pending report access unavailable.');
+        const root = await cclCall(CONFIG.pendingProgram, '^MINE^', 30000);
+        if (!stillActive()) return;
+        let rows = pendingPrintRows(root, scope);
+        if (scope === 'current' && !canViewAll()) {
+          status.textContent = 'Refreshing physician assignments…';
+          if (state.assignmentSaving) throw new Error('Please wait for assignments to finish saving.');
+          await refreshAssignments();
+          if (!assignmentsCurrent() || state.assignmentSaving) {
+            throw new Error(state.assignmentLoadError || 'Unable to verify physician assignments.');
+          }
+          rows = rows.filter(matchesPendingScope);
+        }
+        if (!stillActive()) return;
+        if (!canPrintPending() || !$('pendingLayout').checked || $('printAttending').value !== scope) {
+          throw new Error('Print selection changed. Please try again.');
+        }
+        status.textContent = rows.length ? '' : 'No matching pending comments.';
+        if (rows.length) action(rows);
+      } catch (error) {
+        if (stillActive()) status.textContent = 'Unable to print pending comments. ' + error.message;
+      } finally {
+        printRefreshPending = false;
+        controls.forEach(control => { control.disabled = false; });
+        $('pendingLayout').disabled = !canPrintPending();
+      }
+    }
+
     function withPrintAssignments(action, status, stillActive, previewButton) {
       if (printRefreshPending || !stillActive()) return;
+      if ($('pendingLayout').checked) {
+        return requestPendingPrint(action, status, stillActive, previewButton);
+      }
       status.textContent = '';
       if (canViewAll() || $('printAttending').value !== 'current') {
         action();
@@ -1930,7 +2045,7 @@
         }
         status.textContent = '';
         // If the filter changed while waiting, let the user choose the action again.
-        if ($('printAttending').value === 'current') action();
+        if ($('printAttending').value === 'current' && !$('pendingLayout').checked) action();
       }).finally(() => {
         printRefreshPending = false;
         buttons.forEach(button => { button.disabled = false; });
@@ -1944,6 +2059,7 @@
 
     $('printOptionsButton').addEventListener('click', () => {
       printSession++;
+      $('pendingLayout').disabled = printRefreshPending || !canPrintPending();
       printStatus.textContent = '';
       dialog.showModal();
     });
@@ -1953,8 +2069,8 @@
     $('cancelPrint').addEventListener(
       'click', () => dialog.close()
     );
-    $('previewPrint').addEventListener('click', () => withPrintOptions(() => {
-      buildPrint();
+    $('previewPrint').addEventListener('click', () => withPrintOptions(rows => {
+      buildPrint(rows);
       const printArea = $('printArea');
       const actions = document.createElement('div');
       actions.className = 'no-print print-preview-actions';
@@ -1968,8 +2084,8 @@
       const previewStatus = document.createElement('div');
       previewStatus.className = 'no-print print-assignment-status';
       previewStatus.setAttribute('role', 'status');
-      printButton.addEventListener('click', () => withPrintAssignments(() => {
-        buildPrint();
+      printButton.addEventListener('click', () => withPrintAssignments(rows => {
+        buildPrint(rows);
         printArea.prepend(toolbar, previewStatus);
         window.print();
       }, previewStatus, () => toolbar.isConnected && !dialog.open, printButton));
@@ -2001,8 +2117,8 @@
       dialog.close();
       printArea.scrollIntoView({ behavior: 'smooth' });
     }));
-    $('doPrint').addEventListener('click', () => withPrintOptions(() => {
-      buildPrint();
+    $('doPrint').addEventListener('click', () => withPrintOptions(rows => {
+      buildPrint(rows);
       document.body.classList.remove('print-preview-visible');
       dialog.close();
       window.print();
