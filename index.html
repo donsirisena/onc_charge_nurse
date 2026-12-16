@@ -74,7 +74,6 @@
       <div class="toolbar-actions">
         <button id="refreshButton" type="button" class="secondary">↻ Refresh</button>
         <button id="pendingCommentsButton" type="button" class="secondary">📝 Pending Comments (<span id="pendingCount">0</span>)</button>
-        <button id="runOriginalReport" type="button" class="primary" onclick="CCLLINK('mrd_onc_nursing_schedule', '', 0)">▣ Run DRP Report</button>
         <button id="printOptionsButton" type="button" class="primary">▣ Print Options</button>
       </div>
     </section>
@@ -98,6 +97,7 @@
         <label><input type="radio" name="printLayout" value="detailed"> Detailed Appointment List</label>
         <label><input type="radio" name="printLayout" value="attending"> Appointments by Attending</label>
         <label><input type="radio" name="printLayout" value="worksheet"> Nurse Worksheet (writing space)</label>
+        <label><input type="radio" name="printLayout" value="pending" id="pendingLayout" disabled> Pending Comments Report</label>
       </fieldset>
       <div class="field"><label for="printAttending">Attending to print</label><select id="printAttending"><option value="current">Use dashboard selection</option><option value="all">All Attendings</option></select></div>
       <label class="check"><input type="checkbox" id="printOnlyWithComments" checked> Only patients with nurse comments</label>
